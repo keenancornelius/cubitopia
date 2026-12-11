@@ -40,6 +40,11 @@ const MIN_ATTACK_COOLDOWN: Partial<Record<UnitType, number>> = {
 const RANGED_KITERS = new Set<UnitType>([
   UnitType.ARCHER, UnitType.MAGE, UnitType.BATTLEMAGE,
 ]);
+// Arena battler layout + round cap
+const ARENA_FLANKERS = new Set<UnitType>([UnitType.RIDER, UnitType.ASSASSIN, UnitType.SCOUT]);
+const ARENA_BACKLINE = new Set<UnitType>([UnitType.ARCHER, UnitType.MAGE, UnitType.BATTLEMAGE, UnitType.HEALER]);
+const ARENA_COLUMN = 8;          // units per formation column before a second column opens
+const ARENA_ROUND_LIMIT = 75;    // seconds; then the side with more total health wins
 const KITE_TRIGGER_BONUS = 1; // how close a melee threat must be beyond weapon range to trigger kiting
 const ELEMENT_CYCLE: ElementType[] = [
   ElementType.FIRE, ElementType.WATER, ElementType.LIGHTNING, ElementType.WIND, ElementType.EARTH,
@@ -60,8 +65,8 @@ const MELEE_STRIKE_DELAY: Partial<Record<UnitType, number>> = {
   [UnitType.LUMBERJACK]: 180,
 };
 
-// Combat unit types used in the arena — one of each
-const ARENA_UNIT_POOL: UnitType[] = [
+// Combat unit types used in the arena — one of each (title reinforcements + Arena battler draft pool)
+export const ARENA_UNIT_POOL: UnitType[] = [
   UnitType.WARRIOR, UnitType.ARCHER, UnitType.RIDER, UnitType.PALADIN,
   UnitType.MAGE, UnitType.ASSASSIN, UnitType.SHIELDBEARER, UnitType.BERSERKER,
   UnitType.BATTLEMAGE, UnitType.GREATSWORD, UnitType.OGRE, UnitType.SCOUT,
@@ -97,10 +102,30 @@ function hexToWorld(coord: HexCoord, elevation = 0): THREE.Vector3 {
   return new THREE.Vector3(x, elevation * 0.5 + 0.25, z);
 }
 
+export interface TitleSceneOptions {
+  /**
+   * 'title' (default): endless cinematic battle behind the menu.
+   * 'arena': the Arena battler drives rounds via startRound(); no auto-respawn,
+   * the canvas takes touch/mouse input (drag to orbit, pinch/wheel to zoom).
+   */
+  mode?: 'title' | 'arena';
+  /** Arena mode: fired once per round when a side is wiped out (0 = player army won). */
+  onRoundEnd?: (winner: 0 | 1, round: number) => void;
+}
+
 // ============================================
 // TitleScene
 // ============================================
 export class TitleScene {
+  private readonly _arena: boolean;
+  private readonly _onRoundEnd?: (winner: 0 | 1, round: number) => void;
+  /** Bumped per startRound so a late kill from a cleared round never ends the new one. */
+  private _round = 0;
+  private _roundOver = true;
+  private _pointers = new Map<number, { x: number; y: number }>();
+  private _pinchDist = 0;
+  private _lastInputAt = -Infinity;
+  private _roundTime = 0;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private webglRenderer: THREE.WebGLRenderer | null = null;
@@ -133,7 +158,9 @@ export class TitleScene {
   private _particleTime = 0;
   private _vfxCleanupTimer = 0;
 
-  constructor() {
+  constructor(opts: TitleSceneOptions = {}) {
+    this._arena = opts.mode === 'arena';
+    this._onRoundEnd = opts.onRoundEnd;
     this.scene = new THREE.Scene();
     this.scene.background = this._createSkyGradient();
     // Fog removed
@@ -145,6 +172,11 @@ export class TitleScene {
     // No terrain mesh — just the sky backdrop, lighting, and particles
     this._buildParticles();
     this._setupKeyframes();
+    if (this._arena) {
+      // Side-on view: player army on the left, enemy on the right; portrait screens sit further back
+      this._camTheta = Math.PI / 2;
+      this._camDistance = window.innerWidth < window.innerHeight ? 30 : 22;
+    }
 
     this.unitRenderer = new UnitRenderer(this.scene);
 
@@ -168,9 +200,11 @@ export class TitleScene {
     this._canvas.id = 'title-scene-canvas';
     this._canvas.style.cssText = `
       position:fixed; top:0; left:0; width:100%; height:100%;
-      z-index:19999; pointer-events:none;
+      z-index:${this._arena ? 0 : 19999}; pointer-events:${this._arena ? 'auto' : 'none'};
+      touch-action:none;
     `;
     document.body.appendChild(this._canvas);
+    if (this._arena) this._bindCameraInput(this._canvas);
 
     this.webglRenderer = new THREE.WebGLRenderer({
       canvas: this._canvas,
@@ -190,7 +224,7 @@ export class TitleScene {
     this.camera.aspect = window.innerWidth / window.innerHeight;
     this.camera.updateProjectionMatrix();
 
-    this._spawnWave();
+    if (!this._arena) this._spawnWave();
 
     window.addEventListener('resize', this._onResize);
 
@@ -205,7 +239,8 @@ export class TitleScene {
       this._updateRendering(delta);
       this._updateCamera(delta);
       this._updateParticles(delta);
-      this._checkRespawn(delta);
+      if (this._arena) this._checkRoundEnd(delta);
+      else this._checkRespawn(delta);
       this._sweepOrphanedVFX(delta);
 
       this.webglRenderer!.render(this.scene, this.camera);
@@ -218,6 +253,7 @@ export class TitleScene {
     this._clock.stop();
     cancelAnimationFrame(this._animFrameId);
     window.removeEventListener('resize', this._onResize);
+    if (this._canvas && this._arena) this._unbindCameraInput(this._canvas);
     try {
       if (this.webglRenderer) {
         this.webglRenderer.dispose();
@@ -237,6 +273,132 @@ export class TitleScene {
   }
 
   get isRunning(): boolean { return this._running; }
+
+  // ══════════════════════════════════════════════════════
+  // ARENA ROUNDS (mode: 'arena')
+  // ══════════════════════════════════════════════════════
+
+  /**
+   * Clear the field and start a fresh round: army 0 (player) on the left, army 1 on the right.
+   * Returns the round token passed back to onRoundEnd.
+   */
+  startRound(playerArmy: UnitType[], enemyArmy: UnitType[]): number {
+    for (const u of this._units) this.unitRenderer.removeUnit(u.id);
+    this._units = [];
+    this._deadUnits.clear();
+    this._round++;
+    this._roundOver = false;
+    this._roundTime = 0;
+    this._spawnArmy(playerArmy, 0);
+    this._spawnArmy(enemyArmy, 1);
+    return this._round;
+  }
+
+  /** Tanks in front, casters/ranged behind, fast units on the wings (same layout as the title wave). */
+  private _spawnArmy(types: UnitType[], army: number): void {
+    const side = army === 0 ? -1 : 1;
+    const rows: Record<'front' | 'back' | 'flank', UnitType[]> = { front: [], back: [], flank: [] };
+    for (const t of types) rows[ARENA_FLANKERS.has(t) ? 'flank' : ARENA_BACKLINE.has(t) ? 'back' : 'front'].push(t);
+    const place = (list: UnitType[], depth: number) => {
+      list.forEach((t, i) => {
+        const col = Math.floor(i / ARENA_COLUMN);
+        const inCol = Math.min(ARENA_COLUMN, list.length - col * ARENA_COLUMN);
+        const r = Math.round(((i % ARENA_COLUMN) - (inCol - 1) / 2) * 2);
+        this._spawnUnit(t, army, side * (depth + col), r);
+      });
+    };
+    place(rows.front, 3);
+    place(rows.back, 6);
+    rows.flank.forEach((t, i) => {
+      const flankDir = i % 2 === 0 ? 1 : -1;
+      this._spawnUnit(t, army, side * (4 + (Math.floor(i / 2) % 5)), flankDir * (7 - (Math.floor(i / 2) % 3)));
+    });
+  }
+
+  /**
+   * One verdict per round: a wiped side loses (a mutual wipe counts as a loss for the player).
+   * After ARENA_ROUND_LIMIT seconds the side with more remaining health wins, so kiting or
+   * healer-only standoffs always end.
+   */
+  private _checkRoundEnd(delta: number): void {
+    if (this._roundOver) return;
+    this._roundTime += delta;
+    const alive = [0, 0];
+    const hp = [0, 0];
+    for (const u of this._units) {
+      if (u.state === UnitState.DEAD || this._deadUnits.has(u.id)) continue;
+      alive[u.owner]++;
+      hp[u.owner] += Math.max(0, u.currentHealth);
+    }
+    let winner: 0 | 1;
+    if (alive[0] === 0 || alive[1] === 0) winner = alive[0] > 0 ? 0 : 1;
+    else if (this._roundTime >= ARENA_ROUND_LIMIT) winner = hp[0] > hp[1] ? 0 : 1;
+    else return;
+    this._roundOver = true;
+    this._onRoundEnd?.(winner, this._round);
+  }
+
+  // ── Touch / mouse camera: drag to orbit, pinch or wheel to zoom ──
+  private _bindCameraInput(el: HTMLCanvasElement): void {
+    el.addEventListener('pointerdown', this._onPointerDown);
+    el.addEventListener('pointermove', this._onPointerMove);
+    el.addEventListener('pointerup', this._onPointerUp);
+    el.addEventListener('pointercancel', this._onPointerUp);
+    el.addEventListener('wheel', this._onWheel, { passive: false });
+  }
+
+  private _unbindCameraInput(el: HTMLCanvasElement): void {
+    el.removeEventListener('pointerdown', this._onPointerDown);
+    el.removeEventListener('pointermove', this._onPointerMove);
+    el.removeEventListener('pointerup', this._onPointerUp);
+    el.removeEventListener('pointercancel', this._onPointerUp);
+    el.removeEventListener('wheel', this._onWheel);
+  }
+
+  private _onPointerDown = (e: PointerEvent): void => {
+    (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+    this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    this._pinchDist = this._pointerSpread();
+    this._lastInputAt = this._time;
+  };
+
+  private _onPointerMove = (e: PointerEvent): void => {
+    const prev = this._pointers.get(e.pointerId);
+    if (!prev) return;
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    this._lastInputAt = this._time;
+    if (this._pointers.size === 1) {
+      this._camTheta += dx * 0.008;
+      this._camPhi = Math.min(1.35, Math.max(0.35, this._camPhi - dy * 0.006));
+    } else if (this._pointers.size === 2) {
+      const spread = this._pointerSpread();
+      if (this._pinchDist > 0 && spread > 0) this._zoomBy(this._pinchDist / spread);
+      this._pinchDist = spread;
+    }
+  };
+
+  private _onPointerUp = (e: PointerEvent): void => {
+    this._pointers.delete(e.pointerId);
+    this._pinchDist = this._pointerSpread();
+  };
+
+  private _onWheel = (e: WheelEvent): void => {
+    e.preventDefault();
+    this._lastInputAt = this._time;
+    this._zoomBy(1 + Math.max(-0.3, Math.min(0.3, e.deltaY * 0.001)));
+  };
+
+  private _pointerSpread(): number {
+    if (this._pointers.size < 2) return 0;
+    const [a, b] = [...this._pointers.values()];
+    return Math.hypot(a.x - b.x, a.y - b.y);
+  }
+
+  private _zoomBy(factor: number): void {
+    this._camDistance = Math.min(40, Math.max(8, this._camDistance * factor));
+  }
 
   dispose(): void {
     this.stop();
@@ -352,14 +514,6 @@ export class TitleScene {
   /** Max units per team — matches the initial wave (5 front + 5 back + 3 flankers) */
   private static readonly MAX_TEAM_SIZE = 13;
 
-  /** Full roster to pick reinforcements from (shuffled each time) */
-  private static readonly REINFORCE_POOL: UnitType[] = [
-    UnitType.WARRIOR, UnitType.ARCHER, UnitType.RIDER, UnitType.PALADIN,
-    UnitType.MAGE, UnitType.ASSASSIN, UnitType.SHIELDBEARER, UnitType.BERSERKER,
-    UnitType.BATTLEMAGE, UnitType.GREATSWORD, UnitType.OGRE, UnitType.SCOUT,
-    UnitType.HEALER,
-  ];
-
   private _clearDeadAndRespawn(): void {
     // Remove all dead units from renderer
     for (const unit of this._units) {
@@ -389,7 +543,7 @@ export class TitleScene {
       if (needed <= 0) continue;
 
       // Shuffle the pool so reinforcements are varied each wave
-      const pool = [...TitleScene.REINFORCE_POOL];
+      const pool = [...ARENA_UNIT_POOL];
       for (let i = pool.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
         [pool[i], pool[j]] = [pool[j], pool[i]];
@@ -1102,6 +1256,13 @@ export class TitleScene {
       this._camTarget.lerp(new THREE.Vector3(cx, cy + 0.5, cz), 0.02);
     }
 
+    if (this._arena) {
+      // Player-controlled orbit; drift slowly once the screen has been left alone a few seconds
+      if (this._time - this._lastInputAt > 4) this._camTheta += delta * 0.04;
+      this._applyCameraOrbit();
+      return;
+    }
+
     // Keyframe interpolation
     this._kfTime += delta;
     const kf = this._keyframes[this._kfIndex];
@@ -1118,7 +1279,10 @@ export class TitleScene {
       this._kfIndex = (this._kfIndex + 1) % this._keyframes.length;
     }
 
-    // Apply spherical coords
+    this._applyCameraOrbit();
+  }
+
+  private _applyCameraOrbit(): void {
     const x = this._camTarget.x + this._camDistance * Math.sin(this._camPhi) * Math.cos(this._camTheta);
     const y = this._camTarget.y + this._camDistance * Math.cos(this._camPhi);
     const z = this._camTarget.z + this._camDistance * Math.sin(this._camPhi) * Math.sin(this._camTheta);
